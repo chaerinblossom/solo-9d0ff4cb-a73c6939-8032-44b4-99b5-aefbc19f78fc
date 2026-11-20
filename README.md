@@ -63,13 +63,28 @@ python3 -m logarchive.cli wait
 
 - 换版时把所有“不是新字典”的段标记为 `pending`，后台工作线程按段号顺序分批
   （`RECOMPRESS_BATCH_SIZE`）处理，每段处理完休息 `RECOMPRESS_DELAY_MS` 毫秒，
-  避免和前台请求抢 IO。
+  避免和前台请求抢 IO。**已经使用新字典的段不会进入队列**：它们直接保持
+  `current`，换版错误记录一并清空。
 - 单段转换流程：按记录用 **旧字典** 解压 → 校验 SHA-256/长度 → 用 **新字典** 重压
   → 再解压校验 → 新的 blob 原子 rename 进 `blobs/` → 在一个事务里切换到新 blob 和
   新字典 → 删除旧 blob。旧 blob 只在新记录提交之后才删除。
 - 转换期间段仍可下载：下载读取元数据后用**已打开的**文件描述符解压（POSIX 上即使
   文件随后被 unlink 也能读完），万一撞上 rename/unlink 会重新读元数据重试。
 - 转换期间段仍可入库：压缩与校验都在数据库事务之外完成，只在最后短暂持写锁。
+
+### 重压中切回旧版（回滚）
+
+- 在网页上重新启用一个旧版本是同一条启用路径，同样在一个事务内完成。切回一生效：
+  - 所有**已经使用当前生效字典**的段立即退出重压队列（`recompress_state` 置空、
+    token 清空、错误与失败计数清零），段列表随即显示“当前版本”，待换版统计和
+    “最近失败”横幅同步消失；
+  - 仍在使用其他字典的段保持 `pending`，继续按段号顺序换版，下载与入库不受影响。
+- 启用事务会清空所有在途任务的 `recompress_token`。因此切回前领取任务的旧工作线程，
+  即使稍后才成功或失败，其提交/报错 SQL 都因 token（以及 blob 名）不匹配而落空：
+  它无法替换这些段的压缩文件，也无法写入换版失败记录；旧线程产生的候选 blob 会被
+  当作孤儿清理。
+- 手动重试（单段或“全部重试”）只会重新排入**所用字典不是当前生效字典**的段；
+  已是当前字典的段调用重试返回 `requeued: 0`，不会被无谓地重新重压。
 
 ### 失败与中断
 
@@ -78,13 +93,16 @@ python3 -m logarchive.cli wait
 - 连续失败 `MAX_RECOMPRESS_ATTEMPTS` 次后标记为 `failed`，不再自动重试；页面显示
   原因并可单段或“全部重试”。`failed` 的段**不**计入待换版数量。
 - 进程重启时：
+  - 先纠正库里与当前生效字典不一致的遗留状态：凡是 `dictionary_id` 已指向生效字典、
+    却仍挂着 `pending`/`running`/`failed` 或错误信息的段，一律恢复为 `current` 并
+    清空错误（修复回滚与旧任务交错留下的脏状态）；
   - 状态为 `running` 的段（说明上次死在转换中途）重新排队——旧 blob 从未被替换，
     所以重头再来是安全的；
-  - `failed` 的段获得新的重试预算；
+  - 其余 `failed` 的段获得新的重试预算；
   - `blobs/`、`dictionaries/`、`tmp/` 中的孤儿文件被清理（仅在工作线程启用的进程里做，
     避免和数据目录共享的只读副本互相踩）。
 - 重压在目标字典不再是生效字典时（又换版了）会放弃该次结果并重新排队，不会写入
-  过期版本。
+  过期版本；若该段此时已经与新生效字典一致，则直接退出队列而不是重新排队。
 
 ### 字典删除
 
@@ -109,7 +127,7 @@ python3 -m logarchive.cli wait
 | GET | `/api/segments/{n}` | 单段元数据 |
 | POST | `/api/segments` | `multipart/form-data`：`file`；可选头 `X-Content-SHA256` 校验 |
 | GET | `/api/segments/{n}/download` | 按段号下载原文，响应头带 `X-Segment-Sha256`；支持单区间 `Range` |
-| POST | `/api/recompression/retry` | JSON `{"segment": n}` 重排单段；空 body 重排全部 `pending`/`failed` |
+| POST | `/api/recompression/retry` | JSON `{"segment": n}` 重排单段；空 body 重排全部仍需换版的 `pending`/`failed` 段（已是当前字典的段跳过，返回 `requeued` 计数） |
 
 错误响应统一为 `{"error": {"code": "...", "message": "...", "details": {...}}}`。
 
@@ -150,7 +168,7 @@ python3 -m logarchive.cli wait
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v        # 37 个用例：服务层 + HTTP 层
+python3 -m unittest discover -s tests -v        # 46 个用例：服务层 + HTTP 层
 python3 scripts/acceptance_walkthrough.py --url http://localhost:8080
 python3 scripts/interruption_test.py            # 自带服务进程，SIGKILL 中断后续转
 ```

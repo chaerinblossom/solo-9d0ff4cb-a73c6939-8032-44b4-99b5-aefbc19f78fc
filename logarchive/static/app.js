@@ -515,7 +515,11 @@ function bind() {
   $("retry-failed").addEventListener("click", async () => {
     try {
       const result = await api("/api/recompression/retry", { method: "POST" });
-      toast(`已重新排队 ${result.requeued} 个段`, "ok");
+      if (result.requeued > 0) {
+        toast(`已重新排队 ${result.requeued} 个仍需换版的段`, "ok");
+      } else {
+        toast("没有需要换版的段，未重新排队", "ok");
+      }
       await refreshAll();
     } catch (error) {
       toast(`重试失败：${error.message}`, "err");

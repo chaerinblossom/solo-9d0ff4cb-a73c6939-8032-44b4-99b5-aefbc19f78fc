@@ -101,8 +101,30 @@ class ArchiveService:
         never replaced, so the job is simply queued again.  Failed jobs get a
         fresh attempt budget too, because a restart commonly clears transient
         causes such as a temporarily unreadable volume.
+
+        Any row whose stored dictionary is already the active one is
+        reconciled to the queue-free state, no matter which stale state a
+        previous process left behind (e.g. a rollback that landed while an old
+        conversion job was still running).
         """
         with self.db.write() as conn:
+            active = self._active_dictionary(conn)
+            if active:
+                reconciled = conn.execute(
+                    """
+                    UPDATE segments
+                       SET recompress_state = NULL,
+                           recompress_token = NULL,
+                           recompress_attempts = 0,
+                           recompress_next_at = 0,
+                           recompress_error = NULL
+                     WHERE dictionary_id = ?
+                       AND recompress_state IS NOT NULL
+                    """,
+                    (active["id"],),
+                ).rowcount
+            else:
+                reconciled = 0
             interrupted = conn.execute(
                 """
                 UPDATE segments
@@ -122,6 +144,12 @@ class ArchiveService:
                  WHERE recompress_state = 'failed'
                 """
             ).rowcount
+        if reconciled:
+            log.info(
+                "cleared stale recompression state on %d segment(s) "
+                "already using the active dictionary",
+                reconciled,
+            )
         if interrupted:
             log.info("reset %d interrupted recompression job(s)", interrupted)
         if retried:
@@ -324,6 +352,24 @@ class ArchiveService:
             with self.db.write() as conn:
                 current = self._active_dictionary(conn)
                 if not current or current["id"] != target_id:
+                    # The active dictionary changed while this job was running.
+                    # If this segment already uses the now-active dictionary
+                    # (e.g. an operator rolled back mid-conversion), it must
+                    # leave the queue untouched instead of being re-queued.
+                    conn.execute(
+                        """
+                        UPDATE segments
+                           SET recompress_state = NULL,
+                               recompress_token = NULL,
+                               recompress_attempts = 0,
+                               recompress_next_at = 0,
+                               recompress_error = NULL
+                         WHERE number = ?
+                           AND dictionary_id IS NOT NULL
+                           AND dictionary_id = (SELECT id FROM dictionaries WHERE active = 1)
+                        """,
+                        (number,),
+                    )
                     conn.execute(
                         """
                         UPDATE segments
@@ -408,6 +454,32 @@ class ArchiveService:
         message = f"{type(exc).__name__}: {exc}"[:500]
         # The original blob is left untouched: only retry bookkeeping changes.
         with self.db.write() as conn:
+            active = self._active_dictionary(conn)
+            # A rollback may have happened while this (now stale) job was
+            # running.  If the segment is already stored with the dictionary
+            # that is active again, the failure belongs to an abandoned
+            # conversion and must not mark the segment as failed: take it out
+            # of the queue and clear any switch-version error instead.
+            if active and row["dictionary_id"] == active["id"]:
+                conn.execute(
+                    """
+                    UPDATE segments
+                       SET recompress_state = NULL,
+                           recompress_token = NULL,
+                           recompress_attempts = 0,
+                           recompress_next_at = 0,
+                           recompress_error = NULL
+                     WHERE number = ?
+                    """,
+                    (row["number"],),
+                )
+                log.info(
+                    "ignoring stale failure for segment %d: it already uses "
+                    "the active dictionary %s",
+                    row["number"],
+                    active["id"],
+                )
+                return
             conn.execute(
                 """
                 UPDATE segments
@@ -545,9 +617,29 @@ class ArchiveService:
                 conn.execute(
                     "UPDATE dictionaries SET active = 1 WHERE id = ?", (dictionary_id,)
                 )
-                # Every segment that is not using the new dictionary becomes a
-                # recompression candidate.  Running jobs are re-queued, and the
-                # worker notices that its in-flight target is no longer active.
+                # Segments already stored with the dictionary that is becoming
+                # active need no work at all: drop them out of the recompression
+                # queue immediately and clear any stale switch-version error.
+                # This also covers a rollback to a previously active dictionary
+                # while conversions towards the other version are in flight:
+                # clearing the token invalidates those in-flight jobs, so their
+                # later commits/failures cannot touch these segments.
+                conn.execute(
+                    """
+                    UPDATE segments
+                       SET recompress_state = NULL,
+                           recompress_token = NULL,
+                           recompress_attempts = 0,
+                           recompress_next_at = 0,
+                           recompress_error = NULL
+                     WHERE dictionary_id = ?
+                    """,
+                    (dictionary_id,),
+                )
+                # Every segment that is not using the newly active dictionary
+                # becomes a recompression candidate.  Running jobs are re-queued
+                # (their token is cleared), and the worker notices that its
+                # in-flight target is no longer active.
                 conn.execute(
                     """
                     UPDATE segments
@@ -857,35 +949,51 @@ class ArchiveService:
     # --------------------------------------------------------------- operations
 
     def retry_recompression(self, number: Optional[int] = None) -> dict[str, Any]:
+        """Re-queue failed/pending conversions.
+
+        Only segments that still need a switch -- their stored dictionary is
+        not the currently active one -- are admitted back into the queue.
+        A segment already compressed with the active dictionary must never be
+        retried, even if a stale error record is attached to it.
+        """
+        requeued = 0
         with self.db.write() as conn:
+            active = self._active_dictionary(conn)
             if number is not None:
                 row = conn.execute(
                     "SELECT number FROM segments WHERE number = ?", (number,)
                 ).fetchone()
                 if not row:
                     raise NotFoundError("segment not found")
-                cur = conn.execute(
-                    """
-                    UPDATE segments
-                       SET recompress_state = 'pending', recompress_token = NULL,
-                           recompress_attempts = 0, recompress_next_at = 0,
-                           recompress_error = NULL
-                     WHERE number = ? AND recompress_state != 'running'
-                    """,
-                    (number,),
-                )
-            else:
-                cur = conn.execute(
+                if active:
+                    requeued = conn.execute(
+                        """
+                        UPDATE segments
+                           SET recompress_state = 'pending', recompress_token = NULL,
+                               recompress_attempts = 0, recompress_next_at = 0,
+                               recompress_error = NULL
+                         WHERE number = ?
+                           AND recompress_state != 'running'
+                           AND (dictionary_id IS NULL OR dictionary_id != ?)
+                        """,
+                        (number, active["id"]),
+                    ).rowcount
+            elif active:
+                # Without an active dictionary there is no target version to
+                # convert towards, so nothing can be retried.
+                requeued = conn.execute(
                     """
                     UPDATE segments
                        SET recompress_state = 'pending', recompress_token = NULL,
                            recompress_attempts = 0, recompress_next_at = 0,
                            recompress_error = NULL
                      WHERE recompress_state IN ('pending', 'failed')
-                    """
-                )
+                       AND (dictionary_id IS NULL OR dictionary_id != ?)
+                    """,
+                    (active["id"],),
+                ).rowcount
         self.notify_worker()
-        return {"requeued": cur.rowcount}
+        return {"requeued": requeued}
 
     def run_recompression_once(self, limit: int = 1) -> int:
         """Synchronous conversion helper used by tests and manual recovery."""

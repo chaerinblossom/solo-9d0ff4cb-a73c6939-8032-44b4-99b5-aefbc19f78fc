@@ -380,6 +380,258 @@ class RecompressionResilienceTests(ArchiveTestCase):
         )
 
 
+class SwitchBackTests(ArchiveTestCase):
+    """Rolling back to a previous dictionary while recompression is in flight."""
+
+    def _three_dictionaries(self) -> tuple[dict, dict, dict]:
+        v1 = self.service.create_dictionary("v1", DICT_V1)
+        v2 = self.service.create_dictionary("v2", DICT_V2)
+        v3 = self.service.create_dictionary("v3", DICT_V2 + b"third")
+        return v1, v2, v3
+
+    def test_rollback_releases_segments_already_on_the_active_dictionary(self) -> None:
+        v1, v2, _ = self._three_dictionaries()
+        self.service.activate_dictionary(v1["id"])
+        on_v1 = self.upload("v1-seg.log")
+        self.service.activate_dictionary(v2["id"])
+        on_v2 = self.upload("v2-seg.log", SAMPLE + b"v2\n")
+        self.service.run_recompression_once(limit=10)
+        self.assertEqual(self.service.get_segment(on_v1["number"])["dictionary_id"], v2["id"])
+
+        # Half of the segments already use v2 when v1 comes back.
+        self.service.activate_dictionary(v1["id"])
+        # Re-activate v2 before the queue drains: every v2 segment must leave
+        # the queue at once, with errors cleared.
+        self.service.activate_dictionary(v2["id"])
+
+        for number in (on_v1["number"], on_v2["number"]):
+            row = self.service.get_segment(number)
+            self.assertEqual(row["dictionary_id"], v2["id"])
+            self.assertEqual(row["recompress_state"], "current")
+            self.assertIsNone(row["recompress_error"])
+        status = self.service.status()
+        self.assertEqual(status["backlog"], 0)
+        self.assertEqual(status["states"]["pending"], 0)
+        self.assertEqual(status["states"]["failed"], 0)
+        self.assertIsNone(status["last_recompression_error"])
+        # The worker has nothing to claim for them.
+        self.assertEqual(self.service.run_recompression_once(limit=10), 0)
+        for number in (on_v1["number"], on_v2["number"]):
+            self.assertEqual(self.download(number), self._payload(number))
+
+    def _payload(self, number: int) -> bytes:
+        row = self.service.get_segment(number)
+        _, path = self.service.spool_segment(number)
+        try:
+            return path.read_bytes()
+        finally:
+            os.unlink(path)
+
+    def test_segments_on_other_dictionaries_still_convert_after_rollback(self) -> None:
+        v1, v2, v3 = self._three_dictionaries()
+        self.service.activate_dictionary(v1["id"])
+        v1_seg = self.upload("a.log")
+        self.service.activate_dictionary(v2["id"])
+        v2_seg = self.upload("b.log", SAMPLE + b"b\n")
+        self.service.run_recompression_once(limit=10)
+
+        # v3 activation, then roll back to v2 before anything converts.
+        self.service.activate_dictionary(v3["id"])
+        self.service.activate_dictionary(v2["id"])
+
+        status = self.service.status()
+        # Only the v1-origin segment (now on v2?) -- check precisely:
+        rows = {
+            row["number"]: row for row in self.service.list_segments(limit=10)["items"]
+        }
+        self.assertEqual(rows[v2_seg["number"]]["recompress_state"], "current")
+        self.assertEqual(rows[v1_seg["number"]]["recompress_state"], "current")
+        # Nothing still references v1 after the earlier drain, so backlog is 0.
+        self.assertEqual(status["backlog"], 0)
+
+        # Now a genuine mixed fleet: upload under v3, roll back to v2.
+        self.service.activate_dictionary(v3["id"])
+        v3_seg = self.upload("c.log", SAMPLE + b"c\n")
+        self.service.activate_dictionary(v2["id"])
+        self.assertEqual(
+            self.service.get_segment(v3_seg["number"])["recompress_state"], "pending"
+        )
+        self.assertEqual(self.service.status()["backlog"], 1)
+        self.assertEqual(self.service.run_recompression_once(limit=10), 1)
+        row = self.service.get_segment(v3_seg["number"])
+        self.assertEqual(row["dictionary_id"], v2["id"])
+        self.assertEqual(row["recompress_state"], "current")
+        self.assertEqual(self.download(v3_seg["number"]), SAMPLE + b"c\n")
+
+    def test_stale_job_failure_after_rollback_does_not_mark_current_segment(self) -> None:
+        v1, v2, _ = self._three_dictionaries()
+        self.service.activate_dictionary(v1["id"])
+        segment = self.upload("first.log")
+        self.service.activate_dictionary(v2["id"])
+        self.service.run_recompression_once(limit=10)
+        self.assertEqual(self.service.get_segment(segment["number"])["dictionary_id"], v2["id"])
+
+        # Conversion towards v1 starts; roll back to v2 while it is in flight,
+        # then the stale job fails.
+        self.service.activate_dictionary(v1["id"])
+
+        def fail_after_rollback(*args, **kwargs):
+            self.service.activate_dictionary(v2["id"])
+            raise storage.StorageError("stale job blew up")
+
+        with mock.patch(
+            "logarchive.archive.storage.compress_file", fail_after_rollback
+        ):
+            self.service.run_recompression_once(limit=1)
+
+        row = self.service.get_segment(segment["number"])
+        self.assertEqual(row["dictionary_id"], v2["id"])
+        self.assertEqual(row["recompress_state"], "current")
+        self.assertIsNone(row["recompress_error"])
+        self.assertIsNone(self.service.status()["last_recompression_error"])
+        self.assertEqual(self.download(segment["number"]), SAMPLE)
+
+    def test_stale_job_success_after_rollback_does_not_replace_blob(self) -> None:
+        v1, v2, _ = self._three_dictionaries()
+        self.service.activate_dictionary(v1["id"])
+        segment = self.upload("first.log")
+        self.service.activate_dictionary(v2["id"])
+        self.service.run_recompression_once(limit=10)
+        blob_before = self.service.db.query_one(
+            "SELECT blob_name FROM segments WHERE number = ?", (segment["number"],)
+        )["blob_name"]
+
+        self.service.activate_dictionary(v1["id"])
+        original_compress = storage.compress_file
+
+        def rollback_then_finish(*args, **kwargs):
+            result = original_compress(*args, **kwargs)
+            self.service.activate_dictionary(v2["id"])
+            return result
+
+        with mock.patch(
+            "logarchive.archive.storage.compress_file", rollback_then_finish
+        ):
+            self.service.run_recompression_once(limit=1)
+
+        row = self.service.get_segment(segment["number"])
+        self.assertEqual(row["dictionary_id"], v2["id"])
+        self.assertEqual(row["recompress_state"], "current")
+        blob_after = self.service.db.query_one(
+            "SELECT blob_name FROM segments WHERE number = ?", (segment["number"],)
+        )["blob_name"]
+        self.assertEqual(blob_before, blob_after)
+        # The abandoned candidate blob was cleaned up.
+        self.assertEqual(
+            len(list(self.service.blob_dir.iterdir())),
+            self.service.list_segments()["total"],
+        )
+        self.assertEqual(self.download(segment["number"]), SAMPLE)
+
+    def test_manual_retry_only_queues_segments_needing_conversion(self) -> None:
+        v1, v2, _ = self._three_dictionaries()
+        self.service.activate_dictionary(v1["id"])
+        old = self.upload("old.log")
+        self.service.activate_dictionary(v2["id"])
+        fresh = self.upload("fresh.log", SAMPLE + b"fresh\n")
+        self.service.run_recompression_once(limit=10)
+
+        # Both are on v2; force a stale error onto the converted segment the
+        # way a previous buggy process could leave behind.
+        with self.service.db.write() as conn:
+            conn.execute(
+                "UPDATE segments SET recompress_state = 'failed', recompress_error = 'stale' "
+                "WHERE number = ?",
+                (old["number"],),
+            )
+        # Retrying the already-current single segment enqueues nothing.
+        self.assertEqual(
+            self.service.retry_recompression(old["number"])["requeued"], 0
+        )
+        row = self.service.get_segment(old["number"])
+        self.assertEqual(row["dictionary_id"], v2["id"])
+        self.assertEqual(row["recompress_state"], "failed")
+
+        # Retry-all likewise skips it while no other segment needs work.
+        self.assertEqual(self.service.retry_recompression()["requeued"], 0)
+
+        # Once it genuinely needs conversion (rollback to v1), retry works.
+        self.service.activate_dictionary(v1["id"])
+        self.assertEqual(
+            self.service.retry_recompression(old["number"])["requeued"], 1
+        )
+        self.assertEqual(
+            self.service.get_segment(old["number"])["recompress_state"], "pending"
+        )
+        self.assertEqual(self.service.run_recompression_once(limit=10), 2)
+        for number in (old["number"], fresh["number"]):
+            row = self.service.get_segment(number)
+            self.assertEqual(row["dictionary_id"], v1["id"])
+            self.assertEqual(row["recompress_state"], "current")
+            self.assertIsNone(row["recompress_error"])
+
+    def test_restart_reconciles_segments_already_on_active_dictionary(self) -> None:
+        v1, v2, _ = self._three_dictionaries()
+        self.service.activate_dictionary(v1["id"])
+        segment = self.upload("first.log")
+        self.service.activate_dictionary(v2["id"])
+        self.service.run_recompression_once(limit=10)
+
+        # Simulate leftover wrong states from a process that died around a
+        # rollback: row is on the active (v2) dictionary but still queued /
+        # failed with an error.
+        with self.service.db.write() as conn:
+            conn.execute(
+                "UPDATE segments SET recompress_state = 'failed', "
+                "recompress_attempts = 9, recompress_error = 'leftover failure' "
+                "WHERE number = ?",
+                (segment["number"],),
+            )
+        second = self.upload("second.log", SAMPLE + b"2\n")
+        with self.service.db.write() as conn:
+            conn.execute(
+                "UPDATE segments SET recompress_state = 'running', "
+                "recompress_token = 'dead-token' WHERE number = ?",
+                (second["number"],),
+            )
+
+        restarted = ArchiveService(
+            Config(data_dir=self.tmp, worker_enabled=False, recompress_delay_ms=0)
+        )
+        try:
+            status = restarted.status()
+            self.assertEqual(status["states"]["failed"], 0)
+            self.assertEqual(status["states"]["running"], 0)
+            self.assertEqual(status["backlog"], 0)
+            for number in (segment["number"], second["number"]):
+                row = restarted.get_segment(number)
+                self.assertEqual(row["dictionary_id"], v2["id"])
+                self.assertEqual(row["recompress_state"], "current")
+                self.assertIsNone(row["recompress_error"])
+            self.assertEqual(restarted.run_recompression_once(limit=10), 0)
+            self.assertEqual(
+                restarted.spool_segment(segment["number"])[1].read_bytes(), SAMPLE
+            )
+        finally:
+            restarted.stop_worker()
+
+    def test_downloads_stay_byte_identical_through_rollback_cycle(self) -> None:
+        v1, v2, _ = self._three_dictionaries()
+        self.service.activate_dictionary(v1["id"])
+        payloads = {}
+        for i in range(4):
+            data = SAMPLE + f"seg-{i}\n".encode()
+            path = self.write_segment(f"f{i}.log", data)
+            payloads[self.service.ingest_file(path, f"f{i}.log")["number"]] = data
+        self.service.activate_dictionary(v2["id"])
+        self.service.run_recompression_once(limit=2)
+        self.service.activate_dictionary(v1["id"])
+        self.service.activate_dictionary(v2["id"])
+        self.service.run_recompression_once(limit=10)
+        for number, data in payloads.items():
+            self.assertEqual(self.download(number), data)
+
+
 class ConcurrencyTests(ArchiveTestCase):
     def test_download_and_ingest_continue_while_conversion_is_running(self) -> None:
         v1, v2 = self.make_dictionaries()

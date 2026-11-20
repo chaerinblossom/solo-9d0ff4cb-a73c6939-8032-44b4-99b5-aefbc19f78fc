@@ -342,6 +342,126 @@ class RangeDownloadTests(HttpTestCase):
         self.assertEqual(body, self.payload[7:43])
 
 
+class RollbackOverHttpTests(HttpTestCase):
+    def test_rollback_releases_current_segments_and_retry_skips_them(self) -> None:
+        _, _, body = self.upload_dictionary("v1", DICT_V1, activate=True)
+        v1 = json.loads(body)
+
+        numbers = {}
+        for i in range(3):
+            status, _, body = self.upload_segment(f"seg{i}.log", SAMPLE + bytes([i]))
+            self.assertEqual(status, 201)
+            numbers[i] = json.loads(body)["number"]
+
+        _, _, body = self.upload_dictionary("v2", DICT_V2, activate=True)
+        v2 = json.loads(body)
+
+        # Convert two of the three segments to v2; one stays on v1.
+        self.assertEqual(self.service.run_recompression_once(limit=2), 2)
+
+        # Roll back to v1, then re-activate v2 while the backlog still exists.
+        self.activate(v1["id"])
+        self.activate(v2["id"])
+
+        status, payload = self.get_json("/api/status")
+        self.assertEqual(status, 200)
+        # The two v2 segments left the queue immediately; only the segment
+        # still on v1 remains pending.
+        self.assertEqual(payload["backlog"], 1)
+        self.assertEqual(payload["states"]["pending"], 1)
+        self.assertEqual(payload["states"]["failed"], 0)
+        self.assertIsNone(payload["last_recompression_error"])
+
+        for i in (0, 1):
+            status, seg = self.get_json(f"/api/segments/{numbers[i]}")
+            self.assertEqual(status, 200)
+            self.assertEqual(seg["dictionary_id"], v2["id"])
+            self.assertEqual(seg["recompress_state"], "current")
+            self.assertIsNone(seg["recompress_error"])
+
+        # Manual "retry all" must not re-queue the current v2 segments; it only
+        # touches the single v1 segment still needing conversion.
+        status, _, body = self.request(
+            "POST", "/api/recompression/retry", body=b"",
+            headers={"Content-Length": "0"},
+        )
+        self.assertEqual(status, 202)
+        self.assertEqual(json.loads(body)["requeued"], 1)
+
+        # Single-segment retry on a current segment is a no-op.
+        status, _, body = self.request(
+            "POST", "/api/recompression/retry",
+            body=json.dumps({"segment": numbers[0]}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 202)
+        self.assertEqual(json.loads(body)["requeued"], 0)
+
+        self.assertEqual(self.service.run_recompression_once(limit=10), 1)
+
+        # Rolling back to v1 makes all three genuinely need conversion again;
+        # the retry endpoint and the worker then process only those segments.
+        self.activate(v1["id"])
+        status, payload = self.get_json("/api/status")
+        self.assertEqual(payload["backlog"], 3)
+        status, _, body = self.request(
+            "POST", "/api/recompression/retry", body=b"",
+            headers={"Content-Length": "0"},
+        )
+        self.assertEqual(json.loads(body)["requeued"], 3)
+        self.assertEqual(self.service.run_recompression_once(limit=10), 3)
+        for number in numbers.values():
+            status, seg = self.get_json(f"/api/segments/{number}")
+            self.assertEqual(seg["dictionary_id"], v1["id"])
+            self.assertEqual(seg["recompress_state"], "current")
+            status, _, downloaded = self.request(
+                "GET", f"/api/segments/{number}/download"
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(downloaded, SAMPLE + bytes([next(
+                i for i, n in numbers.items() if n == number
+            )]))
+
+    def test_restart_clears_stale_failure_on_current_dictionary_segment(self) -> None:
+        _, _, body = self.upload_dictionary("v1", DICT_V1, activate=True)
+        v1 = json.loads(body)
+        status, _, body = self.upload_segment("s.log", SAMPLE)
+        self.assertEqual(status, 201)
+        number = json.loads(body)["number"]
+        _, _, body = self.upload_dictionary("v2", DICT_V2, activate=True)
+        v2 = json.loads(body)
+        self.assertEqual(self.service.run_recompression_once(limit=10), 1)
+
+        # A previous process left a bogus failure record on a segment that is
+        # already stored with the active dictionary.
+        with self.service.db.write() as conn:
+            conn.execute(
+                "UPDATE segments SET recompress_state='failed', "
+                "recompress_attempts=9, recompress_error='leftover' WHERE number=?",
+                (number,),
+            )
+
+        restarted = ArchiveService(
+            Config(data_dir=self.tmp, worker_enabled=False, recompress_delay_ms=0)
+        )
+        try:
+            status, payload = self.get_json("/api/status")
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["states"]["failed"], 0)
+            self.assertEqual(payload["backlog"], 0)
+            self.assertIsNone(payload["last_recompression_error"])
+            status, seg = self.get_json(f"/api/segments/{number}")
+            self.assertEqual(seg["dictionary_id"], v2["id"])
+            self.assertEqual(seg["recompress_state"], "current")
+            self.assertIsNone(seg["recompress_error"])
+            status, _, downloaded = self.request(
+                "GET", f"/api/segments/{number}/download"
+            )
+            self.assertEqual(downloaded, SAMPLE)
+        finally:
+            restarted.stop_worker()
+
+
 class WorkerIntegrationTests(HttpTestCase):
     def setUp(self) -> None:
         super().setUp()
